@@ -41,8 +41,9 @@ internal class CastMkvReader(private val source: Source) : CastDemux {
         val isSubtitle get() = type == 17
         val encrypted get() = encodings.any { it.type == 1L }
     }
+    /** [decodeNs] is the stored decode time when the container has one (MP4); Matroska only stores presentation times. */
     class Block(val track: Int, val timeNs: Long, val durationNs: Long?, val keyframe: Boolean,
-                val frames: List<ByteArray>, val position: Long, val cluster: Long)
+                val frames: List<ByteArray>, val position: Long, val cluster: Long, val decodeNs: Long? = null)
     data class CuePoint(val timeNs: Long, val track: Int, val cluster: Long, val relative: Long?)
 
     private data class Element(val id: Long, val data: Long, val end: Long, val unknownSize: Boolean)

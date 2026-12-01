@@ -29,9 +29,21 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
     private val tables: Map<Int, Table>
     private var cueCache: List<CastMkvReader.CuePoint>? = null
 
+    private class Parsed(val key: String, val tracks: List<CastMkvReader.Track>, val durationNs: Long, val tables: Map<Int, Table>)
+
     init {
         try {
-            val moov = readMoov()
+            val (moovAt, moovSize) = findMoov()
+            // Every audio restart (seek) opens a new reader: reuse the parsed index of the same movie.
+            val key = "${source.length}:$moovAt:$moovSize"
+            val parsed = lastParsed?.takeIf { it.key == key } ?: parse(read(moovAt, moovSize), key).also { lastParsed = it }
+            tables = parsed.tables
+            tracks = parsed.tracks
+            durationNs = parsed.durationNs
+        } catch (e: Exception) { runCatching { source.close() }; throw e }
+    }
+
+    private fun parse(moov: ByteArray, key: String): Parsed {
             val m = ByteBuffer.wrap(moov)
             var movieScale = 1000L
             var movieDuration = 0L
@@ -51,12 +63,12 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
                 if (type == "trak") runCatching { parseTrack(m, start, end, movieScale) }.getOrNull()?.let { found += it }
             }
             require(found.any { it.track.isVideo }) { "No video track in this MP4" }
-            tables = found.associateBy { it.track.number }
-            tracks = found.map { it.track }
             val fromTracks = found.maxOf { t -> if (t.dtsNs.isEmpty()) 0L else t.ptsNs.max() }
-            durationNs = if (movieDuration > 0) ticksToNs(movieDuration, movieScale) else fromTracks
-        } catch (e: Exception) { runCatching { source.close() }; throw e }
+            val duration = if (movieDuration > 0) ticksToNs(movieDuration, movieScale) else fromTracks
+            return Parsed(key, found.map { it.track }, duration, found.associateBy { it.track.number })
     }
+
+    override fun positionFor(timeNs: Long, fallback: Long): Long = timeNs
 
     override fun close() = source.close()
 
@@ -89,7 +101,7 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
             val i = next[pick]++
             val duration = if (i + 1 < t.dtsNs.size) t.dtsNs[i + 1] - t.dtsNs[i] else null
             val frames = if (payload) listOf(read(t.offsets[i], t.sizes[i])) else emptyList()
-            val block = CastMkvReader.Block(t.track.number, t.ptsNs[i], duration, t.sync == null || t.sync[i], frames, t.offsets[i], t.dtsNs[i])
+            val block = CastMkvReader.Block(t.track.number, t.ptsNs[i], duration, t.sync == null || t.sync[i], frames, t.offsets[i], t.dtsNs[i], t.dtsNs[i])
             if (!visit(block)) return
         }
     }
@@ -114,7 +126,8 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
 
     // ---- moov ------------------------------------------------------------------------------
 
-    private fun readMoov(): ByteArray {
+    /** Position and size of the moov payload. */
+    private fun findMoov(): Pair<Long, Int> {
         val length = source.length
         var pos = 0L
         val header = ByteArray(16)
@@ -131,7 +144,7 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
             if (type == "moof") throw IOException("Fragmented MP4 needs full conversion")
             if (type == "moov") {
                 require(size - headerSize in 1..MAX_MOOV) { "The MP4 index is too large" }
-                return read(pos + headerSize, (size - headerSize).toInt())
+                return (pos + headerSize) to (size - headerSize).toInt()
             }
             pos += size
         }
@@ -418,6 +431,8 @@ internal class CastMp4Reader(private val source: CastMkvReader.Source) : CastDem
 
     companion object {
         private const val MAX_MOOV = 256L * 1024 * 1024
+        /** One movie is cast at a time; tables are immutable after parsing. */
+        @Volatile private var lastParsed: Parsed? = null
         private val RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
     }
 }

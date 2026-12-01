@@ -28,6 +28,8 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
     var audioConfig: CastFmp4.Audio? = null; private set
     private var audioAnchorSamples = 0L
     private val frameNs: Long
+    /** Added to stored decode times so the first one is not negative (tfdt is unsigned); null = Matroska. */
+    private val decodeShiftNs: Long?
 
     init {
         require(!video.encrypted) { "Encrypted video cannot be cast" }
@@ -41,6 +43,9 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
         frameNs = video.defaultDurationNs.takeIf { it in 1_000_000L..200_000_000L } ?: 41_708_333L
         segments = plan()
         require(segments.isNotEmpty()) { "No keyframes found in this video" }
+        var firstDecode: Long? = null
+        reader.blocks(reader.firstCluster, setOf(video.number), payload = false) { b -> firstDecode = b.decodeNs; false }
+        decodeShiftNs = firstDecode?.let { maxOf(0L, -it) }
         audioCopy = audio != null && isCopyableAac(audio)
         if (audio != null && audioCopy) {
             val rate = audio.sampleRate.toInt()
@@ -121,6 +126,9 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
             .append(if (audioCopy) audio.channels else 2).append("\",URI=\"audio.m3u8\"\n")
         sb.append("#EXT-X-STREAM-INF:BANDWIDTH=").append(bandwidth).append(",CODECS=\"").append(codecs).append('"')
         if (videoConfig.width > 0 && videoConfig.height > 0) sb.append(",RESOLUTION=").append(videoConfig.width).append('x').append(videoConfig.height)
+        // Lets receivers that match the display to the content (24p on a 60 Hz TV judders) pick the right mode.
+        if (video.defaultDurationNs in 1_000_000L..200_000_000L)
+            sb.append(",FRAME-RATE=").append(String.format(Locale.ROOT, "%.3f", 1e9 / video.defaultDurationNs))
         if (audio != null) sb.append(",AUDIO=\"aac\"")
         sb.append("\nvideo.m3u8\n")
         return sb.toString()
@@ -148,26 +156,33 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
         val segment = segments[index]
         val end = segments.getOrNull(index + 1)?.startNs ?: Long.MAX_VALUE
         val pts = ArrayList<Long>()
+        val decode = ArrayList<Long>()
         val data = ArrayList<ByteArray>()
         val keys = ArrayList<Boolean>()
         var started = false
+        var nextDecode: Long? = null
+        val shift = decodeShiftNs
         reader.blocks(segment.cluster, setOf(video.number)) { b ->
             if (!started) {
                 if (b.timeNs > segment.startNs + MAX_SEGMENT_NS) return@blocks false
                 if (!(b.keyframe && abs(b.timeNs - segment.startNs) < 1_000_000L)) return@blocks true
                 started = true
-            } else if (b.keyframe && b.timeNs >= end) return@blocks false
+            } else if (b.keyframe && b.timeNs >= end) { nextDecode = b.decodeNs; return@blocks false }
             for ((i, frame) in b.frames.withIndex()) {
                 pts += toVideoUnits(b.timeNs + i * frameNs); data += frame; keys += b.keyframe && i == 0
+                if (shift != null) decode += toVideoUnits((b.decodeNs ?: b.timeNs) + shift)
             }
             true
         }
         require(started && data.isNotEmpty()) { "Video segment $index is missing its keyframe" }
-        // Matroska stores presentation times in decode order. Decode times are the sorted
-        // presentation times; reordering then shows up as (possibly negative) composition offsets.
-        val dts = pts.sorted()
+        // MP4 stores real decode times: use them, so segments join exactly even with open-GOP
+        // leading pictures (sorting presentation times made such segments overlap and the
+        // receiver dropped frames). Matroska only has presentation times in decode order, so
+        // there decode times are the sorted presentation times.
+        val dts: List<Long> = if (shift != null && decode.size == pts.size) decode else pts.sorted()
         val frameUnits = toVideoUnits(frameNs).toInt().coerceAtLeast(1)
-        val nextDts = segments.getOrNull(index + 1)?.let { toVideoUnits(it.startNs) }
+        val nextDts = if (shift != null) nextDecode?.let { toVideoUnits(it + shift) }
+            else segments.getOrNull(index + 1)?.let { toVideoUnits(it.startNs) }
         val samples = data.indices.map { i ->
             val duration = if (i + 1 < dts.size) dts[i + 1] - dts[i]
                 else nextDts?.let { (it - dts[i]).takeIf { d -> d in 1..frameUnits * 4L } } ?: frameUnits.toLong()

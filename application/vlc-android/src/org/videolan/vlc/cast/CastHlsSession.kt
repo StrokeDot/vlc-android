@@ -166,6 +166,7 @@ internal class CastHlsSession private constructor(
                 Log.i(PERF, "phase=hls-audio-restart wanted=$index producerAt=${current.position}")
                 current.stop()
             }
+            if (current == null) Log.i(PERF, "phase=hls-audio-start wanted=$index")
             producer = (if (audioMode == AudioMode.CODEC) CodecProducer(index) else VlcProducer()).also { it.begin() }
         }
     }
@@ -317,8 +318,8 @@ internal class CastHlsSession private constructor(
 
         private fun readPackets(track: CastMkvReader.Track) {
             try {
-                val from = hls.segments[(start - 1).coerceAtLeast(0)].cluster
                 val startNs = pcmStart * 1_000_000_000L / rate - PREROLL_NS
+                val from = reader.positionFor(startNs, hls.segments[(start - 1).coerceAtLeast(0)].cluster)
                 reader.blocks(from, setOf(track.number)) { b ->
                     if (b.timeNs >= startNs) for (f in b.frames) {
                         while (reading && !queue.offer(Packet(b.timeNs / 1000, f), 50, TimeUnit.MILLISECONDS)) Unit

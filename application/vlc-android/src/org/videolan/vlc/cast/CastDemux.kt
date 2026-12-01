@@ -17,6 +17,12 @@ internal interface CastDemux : Closeable {
     fun cues(): List<CastMkvReader.CuePoint>
     fun blocks(from: Long, wanted: Set<Int>, payload: Boolean = true, visit: (CastMkvReader.Block) -> Boolean)
 
+    /**
+     * Where [blocks] should start to reach audio at [timeNs]. Matroska can only start at a cluster
+     * ([fallback]); MP4 positions are times, so it starts exactly there instead of a whole segment early.
+     */
+    fun positionFor(timeNs: Long, fallback: Long): Long = fallback
+
     companion object {
         /** Opens [source] with the reader that matches its header; throws for other containers. */
         fun open(source: CastMkvReader.Source): CastDemux {
