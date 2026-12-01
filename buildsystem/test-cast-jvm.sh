@@ -40,12 +40,12 @@ ff -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=500:samp
 ff -i "$FX/eac3.mkv" -map 0:a -c:a aac -ac 2 -ar 48000 -f mpegts "$FX/eac3_audio.ts"
 
 echo "== subtitles"
-"$KOTLINC" -nowarn $C/CastMkvReader.kt $C/CastMkvSubtitles.kt $C/CastCueText.kt $C/CastVttText.java buildsystem/tests/CastMatroskaCheck.kt -d "$OUT/sub" 2>&1 | grep -E "error" && exit 1 || true
+"$KOTLINC" -nowarn $C/CastMkvReader.kt $C/CastDemux.kt $C/CastMp4Reader.kt $C/CastMkvSubtitles.kt $C/CastCueText.kt $C/CastVttText.java buildsystem/tests/CastMatroskaCheck.kt -d "$OUT/sub" 2>&1 | grep -E "error" && exit 1 || true
 javac -nowarn -d "$OUT/sub" $C/CastVttText.java
 java -cp "$OUT/sub:$STDLIB" org.videolan.vlc.cast.CastMatroskaCheckKt "$FX"
 
 echo "== streaming conversion"
-"$KOTLINC" -nowarn buildsystem/tests/jvm-stubs/*.kt $C/CastHlsSession.kt $C/CastMkvHls.kt $C/CastMkvReader.kt $C/CastFmp4.kt $C/CastTsAac.kt \
+"$KOTLINC" -nowarn buildsystem/tests/jvm-stubs/*.kt $C/CastHlsSession.kt $C/CastMkvHls.kt $C/CastMkvReader.kt $C/CastDemux.kt $C/CastMp4Reader.kt $C/CastFmp4.kt $C/CastTsAac.kt \
   $C/CastDownmix.java $C/CastGrowingFile.java $C/CastFileServer.java buildsystem/tests/CastHlsServeCheck.kt -d "$OUT/hls" 2>&1 | grep -E "error" && exit 1 || true
 javac -nowarn -cp "$OUT/hls" -d "$OUT/hls" $C/CastDownmix.java $C/CastGrowingFile.java $C/CastFileServer.java
 for movie in h264aac hevc_mm eac3; do

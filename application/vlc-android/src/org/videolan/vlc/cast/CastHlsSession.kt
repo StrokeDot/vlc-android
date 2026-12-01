@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Streaming conversion: serves a Matroska movie to the receiver as HLS (fMP4) while converting it.
+ * Streaming conversion: serves a Matroska or MP4 movie to the receiver as HLS (fMP4) while converting it.
  *
  * Video segments are cut from the original file on request (milliseconds each), so the TV starts
  * after the first few seconds of audio are ready instead of after a full-file rewrite. Audio is
@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal class CastHlsSession private constructor(
     private val context: Context,
-    private val opener: () -> CastMkvReader,
+    private val opener: () -> CastDemux,
     private val localFile: File?,
     private val directory: File,
     private val fileBytes: Long
@@ -44,7 +44,7 @@ internal class CastHlsSession private constructor(
     private val closed = AtomicBoolean(false)
     private val videoFiles = ConcurrentHashMap<Int, File>()
     private val audioFiles = ConcurrentHashMap<Int, File>()
-    private val readerLock = Any() // CastMkvReader is not thread-safe; video and copied audio share it.
+    private val readerLock = Any() // Readers are not thread-safe; video and copied audio share it.
     private val audioLock = Object()
     private val prefetch = Executors.newSingleThreadExecutor { r -> Thread(r, "VLCPlus-HLS-prefetch").apply { isDaemon = true } }
     @Volatile private var producer: AudioProducer? = null
@@ -444,17 +444,17 @@ internal class CastHlsSession private constructor(
         private const val ENCODER_DELAY = 2048
         private const val PREROLL_NS = 200_000_000L
 
-        /** A Matroska movie Android can stream with copied video; null means "use full conversion". */
+        /** A Matroska or MP4 movie Android can stream with copied video; null means "use full conversion". */
         fun open(context: Context, uri: Uri, directory: File): CastHlsSession? = try {
             val local = CastMovieLocation.localFile(context, uri)
             val path = local?.path?.takeIf { local.scheme == "file" || local.scheme == null }?.let(::File)
-            val opener: () -> CastMkvReader = if (path != null) {
-                { FileInputStream(path).let { CastMkvReader(CastMkvReader.ChannelSource(it.channel, it)) } }
+            val opener: () -> CastDemux = if (path != null) {
+                { FileInputStream(path).let { CastDemux.open(CastMkvReader.ChannelSource(it.channel, it)) } }
             } else {
                 require(uri.scheme == "content") { "Only local videos can be streamed" }
-                val contentOpener: () -> CastMkvReader = {
+                val contentOpener: () -> CastDemux = {
                     val fd = requireNotNull(context.contentResolver.openFileDescriptor(uri, "r")) { "The video cannot be opened" }
-                    CastMkvReader(CastMkvReader.ChannelSource(FileInputStream(fd.fileDescriptor).channel, fd))
+                    CastDemux.open(CastMkvReader.ChannelSource(FileInputStream(fd.fileDescriptor).channel, fd))
                 }
                 contentOpener
             }

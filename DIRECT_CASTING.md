@@ -64,7 +64,7 @@ the phone screen off; stop from phone or receiver and verify disconnection.
 
 ## Streaming conversion (Convert in seconds)
 
-**Convert** first tries a streaming conversion for Matroska (MKV/WebM) movies with
+**Convert** first tries a streaming conversion for Matroska (MKV/WebM) and MP4/MOV movies with
 H.264 or HEVC video, the usual "no sound / won't play" case:
 
 - The receiver gets an HLS stream (CMAF/fMP4 audio and video renditions) from
@@ -83,7 +83,7 @@ H.264 or HEVC video, the usual "no sound / won't play" case:
   VLC path adds its own start-up). It no longer depends on the movie's length.
 - If the TV rejects or fails to play the stream, VLC Plus switches to the full
   conversion automatically. Tap **Convert** again while streaming to ask for
-  the full conversion directly. Other containers (MP4, AVI, TS…) still use the
+  the full conversion directly. Other containers (AVI, TS, fragmented MP4…) still use the
   full conversion.
 
 ## Embedded subtitles

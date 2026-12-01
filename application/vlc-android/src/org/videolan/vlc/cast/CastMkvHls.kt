@@ -6,7 +6,7 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Plans and writes an HLS (CMAF) rendition of a Matroska movie without converting it first.
+ * Plans and writes an HLS (CMAF) rendition of a Matroska or MP4 movie without converting it first.
  *
  * Video is copied sample-for-sample into keyframe-aligned fMP4 segments that are produced only
  * when the receiver asks for them, so playback starts after one segment instead of after a full
@@ -14,7 +14,7 @@ import kotlin.math.abs
  * AAC grid shared by every segment, so copied, transcoded and silent-filled segments always join.
  * Android-independent; tested on the JVM against ffmpeg/mkvmerge files.
  */
-internal class CastMkvHls(private val reader: CastMkvReader, val video: CastMkvReader.Track, val audio: CastMkvReader.Track?) {
+internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReader.Track, val audio: CastMkvReader.Track?) {
     class Segment(val startNs: Long, val endNs: Long, val cluster: Long) {
         val durationSeconds get() = (endNs - startNs) / 1e9
     }
@@ -233,11 +233,11 @@ internal class CastMkvHls(private val reader: CastMkvReader, val video: CastMkvR
         val SILENT_STEREO = byteArrayOf(0x21, 0x00, 0x49, 0x90.toByte(), 0x02, 0x19, 0x00, 0x23, 0x80.toByte())
         val SILENT_MONO = byteArrayOf(0x01, 0x40, 0x20, 0x07)
 
-        fun pickVideo(reader: CastMkvReader) = reader.tracks.firstOrNull {
+        fun pickVideo(reader: CastDemux) = reader.tracks.firstOrNull {
             it.isVideo && !it.encrypted && it.codecId in setOf("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC") && it.codecPrivate != null
         }
 
-        fun pickAudio(reader: CastMkvReader) = reader.tracks.filter { it.isAudio && !it.encrypted }
+        fun pickAudio(reader: CastDemux) = reader.tracks.filter { it.isAudio && !it.encrypted }
             .let { all -> all.firstOrNull { it.isDefault } ?: all.firstOrNull() }
     }
 }

@@ -16,7 +16,7 @@ import java.util.zip.Inflater
  * clusters, and the Cues index for O(cues) random access instead of a whole-file walk.
  * Android-independent so it is exercised by JVM tests against ffmpeg-made files.
  */
-internal class CastMkvReader(private val source: Source) : Closeable {
+internal class CastMkvReader(private val source: Source) : CastDemux {
     interface Source : Closeable {
         val length: Long
         /** Reads up to [len] bytes at absolute position [at]; returns the count, or -1 at end. */
@@ -49,11 +49,11 @@ internal class CastMkvReader(private val source: Source) : Closeable {
 
     val length = source.length
     var scaleNs = 1_000_000L; private set
-    var durationNs = 0L; private set
+    override var durationNs = 0L; private set
     var segmentData = 0L; private set
     var segmentEnd = 0L; private set
-    var firstCluster = -1L; private set
-    var tracks: List<Track> = emptyList(); private set
+    override var firstCluster = -1L; private set
+    override var tracks: List<Track> = emptyList(); private set
     private var cuesPosition = -1L
     private var cueCache: List<CuePoint>? = null
 
@@ -296,7 +296,7 @@ internal class CastMkvReader(private val source: Source) : Closeable {
     // ---- cues ------------------------------------------------------------------------------
 
     /** Index entries; empty when the file has no Cues. Loaded once, lazily. */
-    fun cues(): List<CuePoint> {
+    override fun cues(): List<CuePoint> {
         cueCache?.let { return it }
         val list = ArrayList<CuePoint>()
         if (cuesPosition < 0) findTrailingCues()
@@ -347,7 +347,7 @@ internal class CastMkvReader(private val source: Source) : Closeable {
      * Visits blocks of [wanted] tracks in file (decode) order starting at the cluster at [from].
      * Blocks of other tracks are skipped after reading only their header. Return false to stop.
      */
-    fun blocks(from: Long, wanted: Set<Int>, payload: Boolean = true, visit: (Block) -> Boolean) {
+    override fun blocks(from: Long, wanted: Set<Int>, payload: Boolean, visit: (Block) -> Boolean) {
         val byNumber = tracks.associateBy { it.number }
         var pos = from
         while (pos in 0 until segmentEnd) {

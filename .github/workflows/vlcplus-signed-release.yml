@@ -186,4 +186,4 @@ jobs:
           gh release create "$TAG" signed-release/* \
             --target "$GITHUB_SHA" \
             --title "VLC Plus $TAG" \
-            --notes "VLC Plus .11: fixes TV casting session recovery and audio-conversion handoff; restores the stable VLC AAC conversion route; adds embedded MKV text-subtitle extraction (SRT, ASS/SSA, WebVTT) for casting. Includes SHA-256 checksum. Passed automated Android 16 tests; real TV and full-length 4K playback remain to be verified. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."
+            --notes "VLC Plus .23: Convert now streams MP4 movies too (picture copied, only the audio converted ahead of playback), so the TV starts within seconds instead of after a full-file conversion. MKV streaming unchanged; other files still fall back to the full conversion. Includes SHA-256 checksum. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."
