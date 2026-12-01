@@ -248,7 +248,7 @@ class DirectCastActivity : AppCompatActivity(), CastControlsView.Actions {
 
     override fun help() {
         AlertDialog.Builder(this).setTitle("Casting help")
-            .setMessage("Fast cast sends the original file first.\n\nNo sound? Tap Convert: MKV and MP4 movies switch to a TV-compatible stream in seconds. Tap Convert again for the full conversion.\n\nSubtitles: Extract from movie reads compatible embedded text tracks. External SRT/WebVTT files can still be chosen from the movie folder. Bitmap subtitle formats are not yet supported.\n\nStop cancels casting and preparation. Use VLC casting is the original fallback.")
+            .setMessage("Fast cast sends the original file first. If the TV cannot play it, VLC Plus switches to a TV-compatible version on its own.\n\nNo sound? Tap Convert: MKV and MP4 movies switch to a TV-compatible stream in seconds. Tap Convert again for the full conversion.\n\nSubtitles: Extract from movie reads compatible embedded text tracks. External SRT/WebVTT files can still be chosen from the movie folder. Bitmap subtitle formats are not yet supported.\n\nStop cancels casting and preparation. Use VLC casting is the original fallback.")
             .setPositiveButton("OK", null).show()
     }
 

@@ -186,4 +186,4 @@ jobs:
           gh release create "$TAG" signed-release/* \
             --target "$GITHUB_SHA" \
             --title "VLC Plus $TAG" \
-            --notes "VLC Plus .25: smoother streaming Convert for MP4 movies. Video pieces now use the movie's real decode timing, so pieces join exactly and the TV no longer drops frames at some piece boundaries; the stream announces its frame rate so TVs with frame-rate matching can show 24p without judder; seeks and start-up convert audio from the exact position and reuse the movie index. Includes SHA-256 checksum. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."
+            --notes "VLC Plus .26: when the TV cannot play a file, VLC Plus now switches to a TV-compatible stream on its own (no Convert tap needed); MKV streaming gets the same frame-exact timing as MP4, so the TV no longer drops frames at piece boundaries. Includes SHA-256 checksum. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."

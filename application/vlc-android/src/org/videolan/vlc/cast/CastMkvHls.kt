@@ -179,7 +179,8 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
         // leading pictures (sorting presentation times made such segments overlap and the
         // receiver dropped frames). Matroska only has presentation times in decode order, so
         // there decode times are the sorted presentation times.
-        val dts: List<Long> = if (shift != null && decode.size == pts.size) decode else pts.sorted()
+        val dts: List<Long> = if (shift != null && decode.size == pts.size) decode
+            else constantRateDecodeTimes(index, pts.size) ?: pts.sorted()
         val frameUnits = toVideoUnits(frameNs).toInt().coerceAtLeast(1)
         val nextDts = if (shift != null) nextDecode?.let { toVideoUnits(it + shift) }
             else segments.getOrNull(index + 1)?.let { toVideoUnits(it.startNs) }
@@ -189,6 +190,21 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
             CastFmp4.Sample(data[i], duration.toInt().coerceAtLeast(1), (pts[i] - dts[i]).toInt(), keys[i])
         }
         CastFmp4.fragment(out, index + 1, dts[0], samples)
+    }
+
+    /**
+     * Matroska has no decode times. For constant-frame-rate video (the segment holds exactly as many
+     * frames as fit between its keyframe and the next one) they are one frame apart starting at the
+     * keyframe, so consecutive segments join exactly. Sorted presentation times instead made an
+     * open-GOP segment start before the previous one ended, and the receiver dropped frames there.
+     * Returns null (keep sorted times) for variable frame rate or the last segment.
+     */
+    private fun constantRateDecodeTimes(index: Int, count: Int): List<Long>? {
+        if (video.defaultDurationNs !in 1_000_000L..200_000_000L) return null
+        val start = segments[index].startNs
+        val next = segments.getOrNull(index + 1)?.startNs ?: return null
+        if (abs((next - start) - count * frameNs) > frameNs / 2) return null
+        return List(count) { toVideoUnits(start + it * frameNs) }
     }
 
     private fun toVideoUnits(ns: Long) = ns * 9 / 100_000
