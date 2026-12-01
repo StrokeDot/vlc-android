@@ -50,6 +50,7 @@ internal class CastHlsSession private constructor(
     @Volatile private var producer: AudioProducer? = null
     @Volatile var lastError: String? = null; private set
     private val vlcStartFrame: Long
+    @Volatile private var audioHead = 0
 
     init {
         try {
@@ -120,6 +121,10 @@ internal class CastHlsSession private constructor(
     // ---- audio -----------------------------------------------------------------------------
 
     private fun audio(index: Int): File {
+        // Where the receiver is fetching: the producer stays a little ahead of it and
+        // eviction keeps the segments around it (not around the producer).
+        audioHead = index
+        synchronized(audioLock) { audioLock.notifyAll() }
         audioFiles[index]?.takeIf { it.isFile }?.let { return it }
         if (audioMode == AudioMode.COPY) synchronized(readerLock) {
             audioFiles[index]?.takeIf { it.isFile }?.let { return it }
@@ -146,16 +151,19 @@ internal class CastHlsSession private constructor(
         partial.outputStream().use(write)
         if (!partial.renameTo(file)) throw IOException("Could not store an audio segment")
         audioFiles[index] = file
-        evict(audioFiles, index)
+        evict(audioFiles, audioHead)
         return file
     }
 
     private fun ensureProducer(index: Int) {
         synchronized(this) {
+            if (audioFiles[index]?.isFile == true) return
             val current = producer
             if (current != null && current.alive) {
-                // VLC can only run forward; Android decoders restart where the receiver jumped to.
-                if (audioMode == AudioMode.VLC || index in current.start..current.position + RESTART_DISTANCE) return
+                // VLC can only run forward. Android decoders restart where the receiver asks unless they
+                // are about to reach that segment; a segment they already passed (evicted) means restart too.
+                if (audioMode == AudioMode.VLC || index in current.position..current.position + RESTART_DISTANCE) return
+                Log.i(PERF, "phase=hls-audio-restart wanted=$index producerAt=${current.position}")
                 current.stop()
             }
             producer = (if (audioMode == AudioMode.CODEC) CodecProducer(index) else VlcProducer()).also { it.begin() }
@@ -169,7 +177,8 @@ internal class CastHlsSession private constructor(
         @Volatile var position = start; private set
         val alive get() = thread.isAlive && !stopped.get()
         private val frames = HashMap<Long, ByteArray>()
-        fun begin() { thread.isDaemon = true; thread.start() }
+        private var begunAt = 0L
+        fun begin() { begunAt = SystemClock.elapsedRealtime(); thread.isDaemon = true; thread.start() }
         fun stop() { stopped.set(true); thread.interrupt(); stopWork() }
         protected fun check() { if (stopped.get() || closed.get() || Thread.currentThread().isInterrupted) throw InterruptedException() }
         protected open fun stopWork() {}
@@ -185,9 +194,15 @@ internal class CastHlsSession private constructor(
 
         private fun flushSegment() {
             val index = position
+            // Stay a bounded distance ahead of the receiver instead of racing through the whole
+            // movie (which evicted the segments it was about to ask for).
+            synchronized(audioLock) {
+                while (index > audioHead + MAX_AHEAD) { check(); audioLock.wait(500) }
+            }
             val range = hls.audioFrames(index)
             if (!audioFiles.containsKey(index)) store(index) { out -> hls.writeAudio(index, out) { frames[it] } }
             for (k in range) frames.remove(k)
+            if (index == start) Log.i(PERF, "phase=hls-audio-first-segment mode=$audioMode index=$index ms=${SystemClock.elapsedRealtime() - begunAt}")
             position++
             synchronized(audioLock) { audioLock.notifyAll() }
         }
@@ -278,9 +293,12 @@ internal class CastHlsSession private constructor(
                             advanced = true
                         }
                     }
-                    if (!decoderDone) {
+                    // Take every decoded buffer that is ready. Taking one per pass left the decoder's
+                    // input slots full, so each packet waited ~5 ms (about 3.6x real time on a 15T).
+                    while (!decoderDone) {
                         val result = decode(dec, enc)
-                        if (result != 0) advanced = true
+                        if (result == 0) break
+                        advanced = true
                         if (result < 0) decoderDone = true
                     }
                     if (decoderDone) {
@@ -440,6 +458,7 @@ internal class CastHlsSession private constructor(
         private const val KEEP_BEHIND = 3
         private const val KEEP_AHEAD = 12
         private const val RESTART_DISTANCE = 4
+        private const val MAX_AHEAD = 8 // segments (~48 s) converted ahead of the receiver
         private const val AUDIO_WAIT_MS = 20_000L
         private const val ENCODER_DELAY = 2048
         private const val PREROLL_NS = 200_000_000L
