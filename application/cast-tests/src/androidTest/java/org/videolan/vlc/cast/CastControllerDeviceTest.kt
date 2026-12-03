@@ -24,7 +24,7 @@ class CastControllerDeviceTest {
             val input = File(folder, "movie.mkv")
             instrumentation.context.assets.open("cast-fixture.mkv").use { src -> input.outputStream().use { src.copyTo(it) } }
             val original = CastInput.open(instrumentation.targetContext, Uri.fromFile(input))
-            assertEquals("video/x-matroska", original.mime)
+            assertEquals("video/*", original.mime)
             assertEquals(input.length(), original.source.length())
             assertEquals(listOf("movie.mkv"), folder.listFiles()!!.map { it.name })
             val tail = original.source.open(input.length() - 3).use { it.readBytes() }
@@ -46,7 +46,7 @@ class CastControllerDeviceTest {
             val expected = instrumentation.context.assets.open("cast-fixture.mkv").use { it.readBytes() }
             resolver.openOutputStream(uri)!!.use { it.write(expected) }
             val original = CastInput.open(context, uri)
-            assertEquals("video/x-matroska", original.mime)
+            assertEquals("video/*", original.mime)
             assertEquals(expected.size.toLong(), original.source.length())
             val folder = File(context.cacheDir, "provider-preparation-${System.nanoTime()}").apply { mkdirs() }
             try {

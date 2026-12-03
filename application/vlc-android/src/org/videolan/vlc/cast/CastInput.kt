@@ -10,7 +10,10 @@ import java.util.Locale
 
 /** Open seekable originals without copying or remuxing the entire movie first. */
 internal object CastInput {
-    data class Original(val source: CastFileServer.Source, val mime: String)
+    data class Original(val source: CastFileServer.Source, val mime: String, val extension: String)
+
+    /** Lets the TV detect the format itself. TVs that fail on "video/x-matroska" can play the same file this way. */
+    const val ANY_VIDEO = "video/*"
 
     fun open(context: Context, uri: Uri): Original {
         if (uri.scheme == "content") CastMovieLocation.localFile(context, uri)?.let { return open(context, it) }
@@ -37,9 +40,12 @@ internal object CastInput {
                         val asset = context.contentResolver.openAssetFileDescriptor(uri, "r") ?: error("The video cannot be opened")
                         try {
                             val input = asset.createInputStream()
-                            try { input.channel.position(asset.startOffset + offset) }
+                            val base = asset.startOffset + offset
+                            try { input.channel.position(base) }
                             catch (e: Exception) { input.close(); throw e }
-                            return object : InputStream() {
+                            return object : CastFileServer.ChannelledStream() {
+                                override fun channel(): java.nio.channels.FileChannel = input.channel
+                                override fun position() = base
                                 override fun read() = input.read()
                                 override fun read(bytes: ByteArray, start: Int, count: Int) = input.read(bytes, start, count)
                                 override fun close() { try { input.close() } finally { runCatching { asset.close() } } }
@@ -50,13 +56,14 @@ internal object CastInput {
             }
             else -> error("Choose a local video or use VLC casting for this network stream.")
         }
-        val mime = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-            "mkv" -> "video/x-matroska"
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mime = when (extension) {
+            "mkv" -> ANY_VIDEO
             "webm" -> "video/webm"
             "mp4", "m4v", "mov" -> "video/mp4"
             "ts", "m2ts" -> "video/mp2t"
             else -> providerMime?.takeIf { it.startsWith("video/") } ?: "video/mp4"
         }
-        return Original(source, mime)
+        return Original(source, mime, extension)
     }
 }
