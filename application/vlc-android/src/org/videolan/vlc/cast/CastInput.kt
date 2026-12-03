@@ -10,7 +10,10 @@ import java.util.Locale
 
 /** Open seekable originals without copying or remuxing the entire movie first. */
 internal object CastInput {
-    data class Original(val source: CastFileServer.Source, val mime: String)
+    data class Original(val source: CastFileServer.Source, val mime: String, val extension: String)
+
+    /** Lets the TV detect the format itself. TVs that fail on "video/x-matroska" can play the same file this way. */
+    const val ANY_VIDEO = "video/*"
 
     fun open(context: Context, uri: Uri): Original {
         if (uri.scheme == "content") CastMovieLocation.localFile(context, uri)?.let { return open(context, it) }
@@ -53,13 +56,14 @@ internal object CastInput {
             }
             else -> error("Choose a local video or use VLC casting for this network stream.")
         }
-        val mime = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-            "mkv" -> "video/x-matroska"
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mime = when (extension) {
+            "mkv" -> ANY_VIDEO
             "webm" -> "video/webm"
             "mp4", "m4v", "mov" -> "video/mp4"
             "ts", "m2ts" -> "video/mp2t"
             else -> providerMime?.takeIf { it.startsWith("video/") } ?: "video/mp4"
         }
-        return Original(source, mime)
+        return Original(source, mime, extension)
     }
 }

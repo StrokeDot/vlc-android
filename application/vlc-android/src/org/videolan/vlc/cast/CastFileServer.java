@@ -69,7 +69,7 @@ public final class CastFileServer implements Closeable {
         }
     }
     private final Source source;
-    private final String mime,secret=UUID.randomUUID().toString();
+    private volatile String mime;private volatile String mediaName="media";private volatile boolean presented;private final String secret=UUID.randomUUID().toString();
     private volatile byte[] subtitles=new byte[0];
     private final AtomicLong mediaGets=new AtomicLong();
     private final AtomicLong mediaHeads=new AtomicLong();
@@ -107,7 +107,16 @@ public final class CastFileServer implements Closeable {
     }
     public String token(){return secret;}
     private String base(){String host=server.getInetAddress().getHostAddress();if(host.contains(":"))host="["+host+"]";return "http://"+host+":"+server.getLocalPort()+"/"+secret;}
-    public String mediaUrl(){return base()+"/media";}
+    public String mediaUrl(){return base()+"/"+mediaName;}
+    /**
+     * Serves the movie with this type under a new name with a file ending (some receivers pick their
+     * player from it). Earlier names keep working; the new URL tells late errors for the old one apart.
+     */
+    public String present(String type,String extension){
+        mime=type;boolean again=presented;
+        mediaName="media"+(again?"2":"")+(extension.matches("[a-z0-9]{1,5}")?"."+extension:"");
+        presented=true;return mediaUrl();
+    }
     public String setSubtitles(String vtt){subtitles=vtt.getBytes(StandardCharsets.UTF_8);return base()+"/subtitles.vtt";}
     private void serve(Socket socket){
         try(Socket ignored=socket){
@@ -116,7 +125,7 @@ public final class CastFileServer implements Closeable {
             String[] request=first.split(" ");if(request.length!=3)return;
             Map<String,String> headers=new HashMap<>();int size=first.length();
             for(String s;(s=line(in)).length()>0;){size+=s.length();if(size>16384)return;int colon=s.indexOf(':');if(colon>0)headers.put(s.substring(0,colon).toLowerCase(Locale.ROOT),s.substring(colon+1).trim());}
-            boolean media=request[1].equals("/"+secret+"/media"),sub=request[1].equals("/"+secret+"/subtitles.vtt");
+            boolean media=request[1].matches("/"+secret+"/media2?([.][a-z0-9]{1,5})?"),sub=request[1].equals("/"+secret+"/subtitles.vtt");
             String hlsPrefix="/"+secret+"/hls/";Router routes=router;Resource routed=null;
             if(!media&&!sub&&routes!=null&&request[1].startsWith(hlsPrefix)&&!request[1].contains("..")){
                 try{routed=routes.resolve(request[1].substring(hlsPrefix.length()));}

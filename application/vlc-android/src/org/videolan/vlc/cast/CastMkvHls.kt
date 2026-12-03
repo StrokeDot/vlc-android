@@ -20,8 +20,11 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
     }
 
     val segments: List<Segment>
-    val videoConfig: CastFmp4.Video
-    val videoCodec: String
+    /** One re-encoded picture: length-prefixed H.264, presentation time from the source. */
+    class Encoded(val timeNs: Long, val data: ByteArray, val keyframe: Boolean)
+
+    var videoConfig: CastFmp4.Video; private set
+    var videoCodec: String; private set
     /** Source audio is AAC-LC mono/stereo and can be copied without decoding. */
     val audioCopy: Boolean
     /** Output audio format: the copied source format, or 48 kHz/44.1 kHz stereo AAC-LC when transcoding. */
@@ -36,7 +39,7 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
         val private = requireNotNull(video.codecPrivate) { "The video has no codec configuration" }
         videoConfig = when (video.codecId) {
             "V_MPEG4/ISO/AVC" -> CastFmp4.Video("avc1", "avcC", private, video.width, video.height)
-            "V_MPEGH/ISO/HEVC" -> CastFmp4.Video("hvc1", "hvcC", private, video.width, video.height)
+            "V_MPEGH/ISO/HEVC" -> CastFmp4.Video("hvc1", "hvcC", CastFmp4.parameterSetsOnly(private), video.width, video.height)
             else -> throw IllegalArgumentException("This video codec needs full conversion")
         }
         videoCodec = if (videoConfig.fourcc == "avc1") CastFmp4.avcCodec(private) else CastFmp4.hevcCodec(private)
@@ -66,6 +69,12 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
     fun useTranscodedAudio(sampleRate: Int) {
         audioConfig = CastFmp4.Audio(CastFmp4.aacConfig(sampleRate, 2), 2, sampleRate)
         audioAnchorSamples = 0
+    }
+
+    /** The picture is re-encoded: the init segment and playlist describe the encoder's output instead. */
+    fun useTranscodedVideo(config: CastFmp4.Video) {
+        videoConfig = config
+        videoCodec = CastFmp4.avcCodec(config.config)
     }
 
     // ---- planning --------------------------------------------------------------------------
@@ -117,9 +126,10 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
 
     // ---- playlists -------------------------------------------------------------------------
 
-    fun masterPlaylist(fileBytes: Long): String {
+    fun masterPlaylist(fileBytes: Long, videoBitrate: Int = 0): String {
         val seconds = (segments.last().endNs - segments.first().startNs) / 1e9
-        val bandwidth = ((fileBytes * 8 / seconds.coerceAtLeast(1.0)) * 1.3).toLong().coerceAtLeast(500_000L)
+        val average = if (videoBitrate > 0) videoBitrate + 192_000.0 else fileBytes * 8 / seconds.coerceAtLeast(1.0)
+        val bandwidth = (average * 1.3).toLong().coerceAtLeast(500_000L)
         val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")
         val codecs = if (audio != null) "$videoCodec,mp4a.40.2" else videoCodec
         if (audio != null) sb.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"")
@@ -190,6 +200,20 @@ internal class CastMkvHls(private val reader: CastDemux, val video: CastMkvReade
             CastFmp4.Sample(data[i], duration.toInt().coerceAtLeast(1), (pts[i] - dts[i]).toInt(), keys[i])
         }
         CastFmp4.fragment(out, index + 1, dts[0], samples)
+    }
+
+    /** Writes segment [index] from re-encoded pictures, on the same timeline as [writeVideo]. */
+    fun writeEncodedVideo(index: Int, out: OutputStream, pictures: List<Encoded>) {
+        require(pictures.isNotEmpty() && pictures[0].keyframe) { "Video segment $index has no keyframe" }
+        val pts = pictures.map { toVideoUnits(it.timeNs) }
+        val dts = pts.sorted()
+        val frameUnits = toVideoUnits(frameNs).toInt().coerceAtLeast(1)
+        val next = segments.getOrNull(index + 1)?.let { toVideoUnits(it.startNs) }
+        CastFmp4.fragment(out, index + 1, dts[0], pictures.indices.map { i ->
+            val duration = if (i + 1 < dts.size) dts[i + 1] - dts[i]
+                else next?.let { (it - dts[i]).takeIf { d -> d in 1..frameUnits * 4L } } ?: frameUnits.toLong()
+            CastFmp4.Sample(pictures[i].data, duration.toInt().coerceAtLeast(1), (pts[i] - dts[i]).toInt(), pictures[i].keyframe)
+        })
     }
 
     /**

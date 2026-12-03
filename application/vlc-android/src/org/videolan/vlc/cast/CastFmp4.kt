@@ -186,6 +186,33 @@ internal object CastFmp4 {
         return sb.toString()
     }
 
+    /**
+     * hvcC with only VPS/SPS/PPS. x265 in Matroska also stores SEI messages there (encoder and HDR notes);
+     * they are repeated in the stream, so receivers get the plainest configuration possible.
+     */
+    fun parameterSetsOnly(hvcC: ByteArray): ByteArray {
+        if (hvcC.size < 23) return hvcC
+        fun u16(p: Int) = ((hvcC[p].toInt() and 0xff) shl 8) or (hvcC[p + 1].toInt() and 0xff)
+        val out = ByteArrayOutputStream()
+        var kept = 0
+        var p = 23
+        repeat(hvcC[22].toInt() and 0xff) {
+            val start = p
+            if (p + 3 > hvcC.size) return hvcC
+            val type = hvcC[p].toInt() and 0x3f
+            val count = u16(p + 1)
+            p += 3
+            repeat(count) {
+                if (p + 2 > hvcC.size) return hvcC
+                p += 2 + u16(p)
+                if (p > hvcC.size) return hvcC
+            }
+            if (type in 32..34) { out.write(hvcC, start, p - start); kept++ }
+        }
+        if (kept == 0) return hvcC
+        return hvcC.copyOf(22) + kept.toByte() + out.toByteArray()
+    }
+
     /** AudioSpecificConfig for AAC-LC. */
     fun aacConfig(sampleRate: Int, channels: Int): ByteArray {
         val rates = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)

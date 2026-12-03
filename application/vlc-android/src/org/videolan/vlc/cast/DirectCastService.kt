@@ -65,6 +65,9 @@ class DirectCastService : Service() {
     @Volatile private var hlsFallbackStarted = false
     /** The original file failed on the TV and conversion was started automatically (once per cast). */
     @Volatile private var autoConvertStarted = false
+    /** The original was offered a second time as CastInput.ANY_VIDEO (once per cast). */
+    @Volatile private var retriedAsAnyVideo = false
+    @Volatile private var originalExtension = ""
     private var notifiedText: String? = null
     private var notifiedAt = 0L
     @Volatile private var convertedUrlAwaitingPlayback: String? = null
@@ -128,6 +131,7 @@ class DirectCastService : Service() {
                         directory = folder
                         hlsFallbackStarted = false
                         autoConvertStarted = false
+                        retriedAsAnyVideo = false
                         // Convert-before-casting first tries streaming conversion: copied video segments
                         // made on demand, so the TV starts in seconds. Full conversion is the fallback.
                         val streaming = if (convert) {
@@ -148,6 +152,8 @@ class DirectCastService : Service() {
                         val source = original?.source ?: CastFileServer.FileSource(requireNotNull(prepared).file)
                         val mime = original?.mime ?: requireNotNull(prepared).mime
                         val http = CastFileServer(local, source, mime)
+                        originalExtension = original?.extension ?: ""
+                        if (original != null) http.present(mime, original.extension)
                         val streamUrl = streaming?.let { http.setRouter(it) }
                         val captions = subtitleText?.let { http.setSubtitles(it) }
                         val client = CastConnection(address, port,
@@ -163,7 +169,8 @@ class DirectCastService : Service() {
                                 update { if (current.active) current.copy(message = "Reconnecting to $device…", error = null) else current }
                             },
                             notice = { message -> update { if (current.active) current.copy(message = message) else current } },
-                            mediaError = { url -> convertAutomatically("load-failed", url) })
+                            mediaError = { url -> convertAutomatically("load-failed", url) },
+                            replacing = { replacing() })
                         synchronized(resources) {
                             if (destroyed || !ctx.isActive) { http.close(); client.close(); streaming?.close(); return@launch }
                             server = http; connection = client
@@ -222,6 +229,7 @@ class DirectCastService : Service() {
 
     private fun loadCurrent() = synchronized(resources) {
         if (!destroyed && current.active) {
+            Log.i("VLCPlus/CastPerf", "phase=load type=$mediaMime ext=$originalExtension")
             bufferingSinceMs = 0L
             bufferingAtPositionMs = -1L
             bufferingWarningIssued = false
@@ -231,37 +239,74 @@ class DirectCastService : Service() {
         }
     }
 
-    /** The receiver rejected the streaming version: switch to full conversion instead of ending the cast. */
+    /** The receiver rejected the copied picture: re-encode it live. A rejected re-encoded stream ends the cast. */
     private fun streamingFailed(url: String): Boolean {
-        if (!url.contains("/hls/") || hls == null || hlsFallbackStarted || !current.active) return false
+        val session = hls
+        if (!url.contains("/hls/") || session == null || !current.active) return false
+        if (session.reencode) {
+            failure("This TV could not play the movie, even after converting it.")
+            return true
+        }
+        if (hlsFallbackStarted) return false
         hlsFallbackStarted = true
-        Log.w("VLCPlus/CastPerf", "phase=hls-rejected-by-receiver fallback=full-conversion")
-        synchronized(resources) { server?.setRouter(null); hls?.close(); hls = null }
-        update { current.copy(preparing = false, message = "This TV needs the full conversion. Preparing it…") }
-        prepareAudioWhileCasting(forceFull = true)
+        freezePosition()
+        // The full conversion only copies the picture, so it cannot help a TV that refuses the picture.
+        Log.w("VLCPlus/CastPerf", "phase=hls-rejected-by-receiver fallback=reencode")
+        update { current.copy(preparing = false, message = "This TV needs a different picture format. Converting live…") }
+        prepareAudioWhileCasting(automatic = true)
         return true
     }
 
     /**
      * The TV could not play what it was given (SPEC-001 Q1): switch on its own instead of asking for Convert.
      * Original file → streaming conversion (full conversion if that is not possible); a failing stream →
-     * full conversion. Returns false when nothing is left to try, so the caller reports the error.
+     * the same stream with the picture re-encoded live. Returns false when nothing is left to try, so the caller reports the error.
      */
     private fun convertAutomatically(reason: String, url: String = mediaUrl): Boolean {
         if (!current.active) return false
         // A late error for a version that was already replaced (e.g. the original after switching).
         if (url.isNotEmpty() && url != mediaUrl) return true
+        // The TV reports one failure several times (error status, LOAD_FAILED). The repeats used to end
+        // the cast and cancel the conversion that the first one had just started.
+        if (replacing()) return true
+        // A slow start of the re-encoded stream only shows the stall message; there is nothing else to try.
+        if (reason == "receiver-stalled" && hls?.reencode == true) return false
         if (url.contains("/hls/")) return streamingFailed(url)
         // Repeated errors while the automatic conversion is under way are expected; ignore them.
         if (autoConvertStarted) return current.preparing || conversionJob?.isActive == true || convertedUrlAwaitingPlayback != null
         if (hls != null || preparedOutput != null || current.preparing || conversionJob?.isActive == true) return false
-        autoConvertStarted = true
         playbackRequested = true
+        freezePosition()
+        if (!retriedAsAnyVideo && mediaMime != CastInput.ANY_VIDEO) {
+            // Cheapest alternative first: the same file, letting the TV detect its format.
+            retriedAsAnyVideo = true
+            val retry = synchronized(resources) {
+                server?.let { mediaMime = CastInput.ANY_VIDEO; mediaUrl = it.present(mediaMime, originalExtension); true } ?: false
+            }
+            if (retry) {
+                Log.i("VLCPlus/CastPerf", "phase=retry-original type=$mediaMime reason=$reason")
+                loadCurrent()
+                return true
+            }
+        }
+        autoConvertStarted = true
         Log.i("VLCPlus/CastPerf", "phase=auto-convert reason=$reason")
         update { current.copy(message = "This TV can't play this file as it is. Converting for TV…", error = null) }
         prepareAudioWhileCasting(automatic = true)
         return true
     }
+
+    /**
+     * The TV stopped with an error, but its last status may have said PLAYING: without this the clock
+     * keeps running with no picture, and the replacement would start that much too late in the movie.
+     */
+    private fun freezePosition() = update {
+        current.copy(playing = false, positionUpdatedAt = SystemClock.elapsedRealtime())
+    }
+
+    /** A replacement for a version the TV rejected is being prepared. */
+    private fun replacing() = current.active && (autoConvertStarted || hlsFallbackStarted) &&
+        (current.preparing || conversionJob?.isActive == true)
 
     private fun prepareAudioWhileCasting(forceFull: Boolean = false, automatic: Boolean = false) {
         if ((!current.connected && !forceFull && !automatic) || current.preparing || conversionJob?.isActive == true) return
@@ -272,7 +317,18 @@ class DirectCastService : Service() {
             var attempt: File? = null
             var retained = false
             val preparationStartMs = SystemClock.elapsedRealtime()
-            if (!forceFull && hls == null && !hlsFallbackStarted && startStreaming(ctx, preparationStartMs)) return@launch
+            if (!forceFull) {
+                // Convert while the copied stream is on (or was refused) means: re-encode the picture too.
+                val active = hls
+                val reencode = active != null || hlsFallbackStarted
+                if (active?.reencode == true) { update { current.copy(preparing = false, message = "Already converting live for this TV.") }; return@launch }
+                if (startStreaming(ctx, preparationStartMs, reencode)) return@launch
+                if (reencode) {
+                    if (ctx.isActive && hlsFallbackStarted) failure("This phone could not convert the movie's picture for the TV.")
+                    else update { current.copy(preparing = false, message = "Live conversion is not possible for this movie.") }
+                    return@launch
+                }
+            }
             try {
                 Log.i("VLCPlus/CastPerf", "phase=live-conversion-start receiverConnected=${current.connected} playback=${current.playing}")
                 val root = requireNotNull(directory)
@@ -308,14 +364,23 @@ class DirectCastService : Service() {
     }
 
     /** Live Convert: switch the receiver to the streaming version at the current position. */
-    private fun startStreaming(ctx: kotlin.coroutines.CoroutineContext, startedMs: Long): Boolean {
+    private fun startStreaming(ctx: kotlin.coroutines.CoroutineContext, startedMs: Long, reencode: Boolean): Boolean {
         val root = directory ?: return false
-        val session = CastHlsSession.open(this, Uri.parse(current.mediaUri), File(root, "hls-${UUID.randomUUID()}").apply { mkdirs() }) ?: return false
+        val session = CastHlsSession.open(this, Uri.parse(current.mediaUri), File(root, "hls-${UUID.randomUUID()}").apply { mkdirs() }, reencode) ?: return false
+        if (reencode) try {
+            session.startVideo(current.position)
+            session.onVideoFailure = { scope.launch { if (hls === session) failure("The live conversion stopped. Cast the movie again.") } }
+        } catch (e: Exception) {
+            Log.w("VLCPlus/CastPerf", "phase=hls-reencode-unavailable reason=${e.message}")
+            session.close()
+            return false
+        }
         synchronized(resources) {
             val http = server
             if (destroyed || !ctx.isActive || !current.active || http == null) { session.close(); return true }
             hls?.close(); hls = session
-            mediaUrl = http.setRouter(session); mediaMime = CastHlsSession.MIME
+            mediaUrl = http.setRouter(session).let { if (reencode) it.replace("master.m3u8", CastHlsSession.LIVE_PLAYLIST) else it }
+            mediaMime = CastHlsSession.MIME
             val now = SystemClock.elapsedRealtime()
             convertedUrlAwaitingPlayback = mediaUrl
             conversionHandoffAtMs = now
@@ -339,6 +404,7 @@ class DirectCastService : Service() {
             failure("The receiver cannot play this file. Tap Convert to prepare compatible audio, or use VLC casting."); return
         }
         if (playing == "IDLE") {
+            if (replacing()) return
             update { current.copy(active = false, connected = false, preparing = false,
                 message = if (idle == "FINISHED") "Playback finished" else "Playback stopped on $device") }
             stopSelf(); return

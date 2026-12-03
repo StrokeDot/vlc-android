@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Streaming conversion: serves a Matroska or MP4 movie to the receiver as HLS (fMP4) while converting it.
@@ -34,7 +35,9 @@ internal class CastHlsSession private constructor(
     private val opener: () -> CastDemux,
     private val localFile: File?,
     private val directory: File,
-    private val fileBytes: Long
+    private val fileBytes: Long,
+    /** The picture is re-encoded to H.264 (the TV refused the original one); otherwise it is copied. */
+    val reencode: Boolean
 ) : Closeable, CastFileServer.Router {
     enum class AudioMode { NONE, COPY, CODEC, VLC }
 
@@ -51,6 +54,15 @@ internal class CastHlsSession private constructor(
     @Volatile var lastError: String? = null; private set
     private val vlcStartFrame: Long
     @Volatile private var audioHead = 0
+    private val requests = AtomicInteger()
+    private val videoLock = Object()
+    @Volatile private var videoProducer: VideoProducer? = null
+    @Volatile private var videoHead = 0
+    @Volatile private var videoError: String? = null
+    @Volatile private var videoReady = false
+    /** Called once when re-encoding fails while the TV is playing. */
+    @Volatile var onVideoFailure: (() -> Unit)? = null
+    private val videoBitrate: Int
 
     init {
         try {
@@ -67,7 +79,10 @@ internal class CastHlsSession private constructor(
             if (audioMode == AudioMode.VLC) hls.useTranscodedAudio(48000)
             vlcStartFrame = if (audioMode == AudioMode.VLC) hls.transcodedStartFrame() else 0L
             if (audioMode == AudioMode.CODEC) hls.useTranscodedAudio(codecOutputRate(audio!!))
-            Log.i(PERF, "path=hls segments=${hls.segments.size} video=${hls.videoCodec} audio=$audioMode")
+            val seconds = ((hls.segments.last().endNs - hls.segments.first().startNs) / 1e9).coerceAtLeast(1.0)
+            // SPEC-001 Q2: about twice the source rate (H.264 needs more than HEVC), at most 20 Mbps.
+            videoBitrate = if (reencode) (fileBytes * 8 / seconds * 2).toLong().coerceIn(4_000_000L, 20_000_000L).toInt() else 0
+            Log.i(PERF, "reencode=$reencode bitrate=$videoBitrate path=hls segments=${hls.segments.size} video=${hls.videoCodec} audio=$audioMode")
         } catch (e: Exception) { videoReader.close(); throw e }
     }
 
@@ -75,8 +90,10 @@ internal class CastHlsSession private constructor(
 
     override fun resolve(name: String): CastFileServer.Resource? {
         if (closed.get()) return null
+        // What the receiver asked for before it started (or gave up).
+        if (requests.incrementAndGet() <= 20) Log.i(PERF, "phase=hls-request name=$name")
         return when {
-            name == "master.m3u8" -> CastFileServer.bytes(hls.masterPlaylist(fileBytes).toByteArray(), PLAYLIST)
+            name == "master.m3u8" || name == LIVE_PLAYLIST -> CastFileServer.bytes(hls.masterPlaylist(fileBytes, videoBitrate).toByteArray(), PLAYLIST)
             name == "video.m3u8" -> CastFileServer.bytes(hls.mediaPlaylist(false).toByteArray(), PLAYLIST)
             name == "audio.m3u8" && audioMode != AudioMode.NONE -> CastFileServer.bytes(hls.mediaPlaylist(true).toByteArray(), PLAYLIST)
             name == "video-init.mp4" -> CastFileServer.bytes(CastFmp4.init(hls.videoConfig), "video/mp4")
@@ -92,11 +109,103 @@ internal class CastHlsSession private constructor(
     // ---- video -----------------------------------------------------------------------------
 
     private fun video(index: Int): File {
+        if (reencode) return encodedVideo(index)
         val file = synchronized(readerLock) { videoSegment(index) }
         // The receiver asks for segments in order; have the next one ready.
         if (index + 1 < hls.segments.size && !videoFiles.containsKey(index + 1))
             runCatching { prefetch.execute { runCatching { synchronized(readerLock) { videoSegment(index + 1) } } } }
         return file
+    }
+
+    /** Starts re-encoding at [positionMs] and waits until the first segment is ready for the TV. */
+    fun startVideo(positionMs: Long) {
+        val index = hls.segmentAt(positionMs * 1_000_000L)
+        encodedVideo(index)
+        if (!videoReady) throw IOException("The video encoder gave no configuration")
+    }
+
+    private fun encodedVideo(index: Int): File {
+        videoHead = index
+        synchronized(videoLock) { videoLock.notifyAll() }
+        videoFiles[index]?.takeIf { it.isFile }?.let { return it }
+        synchronized(this) {
+            val current = videoProducer
+            if (videoFiles[index]?.isFile != true && !(current != null && current.alive && index in current.position..current.position + 2)) {
+                Log.i(PERF, "phase=hls-reencode-start wanted=$index producerAt=${current?.position}")
+                current?.stop()
+                videoProducer = VideoProducer(index).also { it.begin() }
+            }
+        }
+        val deadline = SystemClock.elapsedRealtime() + AUDIO_WAIT_MS
+        synchronized(videoLock) {
+            while (true) {
+                videoFiles[index]?.takeIf { it.isFile }?.let { return it }
+                videoError?.let { throw IOException(it) }
+                if (closed.get()) throw IOException("Streaming stopped")
+                val left = deadline - SystemClock.elapsedRealtime()
+                if (left <= 0) throw IOException("Video segment $index is not ready yet")
+                try { videoLock.wait(left) } catch (e: InterruptedException) { throw IOException("Streaming stopped", e) }
+            }
+        }
+    }
+
+    /** Re-encodes from segment [start] onwards, a little ahead of the TV; a jump starts a new one. */
+    private inner class VideoProducer(private val start: Int) : CastVideoReencoder.Listener {
+        private val thread = Thread({ run() }, "VLCPlus-HLS-video").apply { isDaemon = true }
+        private val stopped = AtomicBoolean(false)
+        @Volatile var position = start; private set
+        private var segmentStartedAt = 0L
+        val alive get() = thread.isAlive && !stopped.get()
+        fun begin() { segmentStartedAt = SystemClock.elapsedRealtime(); thread.start() }
+        fun stop() { stopped.set(true); thread.interrupt() }
+
+        override fun check() { if (stopped.get() || closed.get() || Thread.currentThread().isInterrupted) throw InterruptedException() }
+
+        override fun beforeSegment(index: Int) {
+            synchronized(videoLock) { while (index > videoHead + VIDEO_AHEAD) { check(); videoLock.wait(500) } }
+            segmentStartedAt = SystemClock.elapsedRealtime()
+        }
+
+        override fun config(config: CastFmp4.Video) {
+            synchronized(videoLock) {
+                if (!videoReady) { hls.useTranscodedVideo(config); videoReady = true }
+                // The TV got one description for the whole movie, so every run must match it.
+                else require(hls.videoConfig.config.contentEquals(config.config)) { "The video encoder changed its format" }
+            }
+        }
+
+        override fun segment(index: Int, samples: List<CastMkvHls.Encoded>) {
+            check()
+            // Unique name: a stopped producer may still be writing the same segment.
+            val partial = File(directory, "v$index-${System.nanoTime()}.part")
+            partial.outputStream().use { hls.writeEncodedVideo(index, it, samples) }
+            synchronized(videoLock) {
+                check()
+                val file = File(directory, "v$index.m4s")
+                if (videoFiles[index]?.isFile == true) partial.delete()
+                else { if (!partial.renameTo(file)) throw IOException("Could not store a video segment"); videoFiles[index] = file }
+                evict(videoFiles, videoHead)
+                position = index + 1
+                videoLock.notifyAll()
+            }
+            // Speed shows whether the phone keeps up: it must stay well above 1.0.
+            val ms = (SystemClock.elapsedRealtime() - segmentStartedAt).coerceAtLeast(1)
+            if (index < start + 3 || index % 20 == 0) Log.i(PERF, "phase=hls-reencode-segment index=$index ms=$ms speed=" +
+                String.format(java.util.Locale.ROOT, "%.1f", hls.segments[index].durationSeconds * 1000 / ms) + " pictures=${samples.size}")
+        }
+
+        private fun run() {
+            try {
+                opener().use { CastVideoReencoder(hls, it, start, videoBitrate, this).run() }
+            } catch (_: InterruptedException) {
+            } catch (e: Throwable) {
+                if (!stopped.get() && !closed.get()) {
+                    Log.w(PERF, "phase=hls-reencode-failed at=$position", e)
+                    videoError = e.message ?: "Video conversion failed"
+                    onVideoFailure?.invoke()
+                }
+            } finally { synchronized(videoLock) { videoLock.notifyAll() } }
+        }
     }
 
     private fun videoSegment(index: Int): File {
@@ -140,7 +249,8 @@ internal class CastHlsSession private constructor(
                 val left = deadline - SystemClock.elapsedRealtime()
                 // 503 makes the receiver retry; a long VLC catch-up after a far seek stays recoverable.
                 if (left <= 0) throw IOException("Audio segment $index is not ready yet")
-                audioLock.wait(left)
+                // The file server interrupts its workers when casting stops; uncaught, that crashed the app.
+                try { audioLock.wait(left) } catch (e: InterruptedException) { throw IOException("Streaming stopped", e) }
             }
         }
     }
@@ -446,6 +556,8 @@ internal class CastHlsSession private constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         producer?.stop()
+        videoProducer?.stop()
+        synchronized(videoLock) { videoLock.notifyAll() }
         prefetch.shutdownNow()
         synchronized(audioLock) { audioLock.notifyAll() }
         synchronized(readerLock) { runCatching { videoReader.close() } }
@@ -454,6 +566,9 @@ internal class CastHlsSession private constructor(
 
     companion object {
         const val MIME = "application/x-mpegURL" // same as CastConnection.HLS_MIME
+        /** Own name for the re-encoded stream, so a late error for the copied one is recognised. */
+        const val LIVE_PLAYLIST = "live.m3u8"
+        private const val VIDEO_AHEAD = 4 // segments converted ahead of the TV
         private const val PLAYLIST = "application/vnd.apple.mpegurl"
         private const val PERF = "VLCPlus/CastPerf"
         private const val KEEP_BEHIND = 3
@@ -465,7 +580,7 @@ internal class CastHlsSession private constructor(
         private const val PREROLL_NS = 200_000_000L
 
         /** A Matroska or MP4 movie Android can stream with copied video; null means "use full conversion". */
-        fun open(context: Context, uri: Uri, directory: File): CastHlsSession? = try {
+        fun open(context: Context, uri: Uri, directory: File, reencode: Boolean = false): CastHlsSession? = try {
             val local = CastMovieLocation.localFile(context, uri)
             val path = local?.path?.takeIf { local.scheme == "file" || local.scheme == null }?.let(::File)
             val opener: () -> CastDemux = if (path != null) {
@@ -479,7 +594,7 @@ internal class CastHlsSession private constructor(
                 contentOpener
             }
             val size = path?.length() ?: context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
-            CastHlsSession(context.applicationContext, opener, path, directory, size)
+            CastHlsSession(context.applicationContext, opener, path, directory, size, reencode)
         } catch (e: Exception) {
             Log.i(PERF, "path=hls-unavailable reason=${e.message}")
             null

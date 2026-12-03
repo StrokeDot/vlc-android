@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 package org.videolan.vlc.cast
 
+import android.util.Log
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,7 +35,12 @@ internal class CastConnection(
      * The receiver could not play [url] (rejected, failed or errored). Return true when the caller
      * will load something else (e.g. full conversion after a streaming attempt) so the session stays up.
      */
-    private val mediaError: (url: String) -> Boolean = { false }
+    private val mediaError: (url: String) -> Boolean = { false },
+    /**
+     * True while the caller prepares a replacement for a version the TV rejected. The TV then has nothing
+     * to play (IDLE, or its player app closes after a few minutes); that must not end the session.
+     */
+    private val replacing: () -> Boolean = { false }
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val request = AtomicInteger()
@@ -46,6 +52,7 @@ internal class CastConnection(
     @Volatile private var mediaSession: Long? = null
     private var receiverSession: String? = null
     private var launching = false
+    private var failedSession = -1L
     @Volatile private var recovering = false
     private var recoveryAttempts = 0
     private var activeMediaUrl: String? = null
@@ -177,17 +184,27 @@ internal class CastConnection(
                                     volume?.let { setVolume(it) }
                                 }
                                 CastSessionPolicy.ERROR -> {
+                                    logError(data, media)
+                                    // Repeated report about the version that was just replaced, not about the pending one.
+                                    val session = media?.optLong("mediaSessionId", -1) ?: -1
+                                    val content = media?.optJSONObject("media")?.optString("contentId") ?: ""
+                                    if (waiting != null && data.optInt("requestId", -1) != waiting.requestId &&
+                                        (content.isNotEmpty() && content != waiting.url ||
+                                            session >= 0 && (session == waiting.previousSession || session == failedSession))) continue@messages
+                                    if (session >= 0) failedSession = session
                                     val failedUrl = waiting?.url ?: media?.optJSONObject("media")?.optString("contentId")?.takeIf { it.isNotEmpty() } ?: activeMediaUrl ?: ""
                                     pendingLoad = null
                                     if (!mediaError(failedUrl)) throw IllegalStateException("The receiver cannot play this file. Tap Convert to prepare compatible audio, or use VLC casting.")
                                 }
-                                CastSessionPolicy.END -> {
+                                CastSessionPolicy.END -> if (!replacing()) {
                                     status(media ?: JSONObject().put("playerState", "IDLE").put("idleReason", "CANCELLED"))
                                     close()
                                 }
                             }
                         }
+                        "ERROR" -> logError(data, null)
                         "INVALID_REQUEST" -> {
+                            logError(data, null)
                             val id = data.optInt("requestId", -1)
                             when {
                                 synchronized(writeLock) { styleRequests.remove(id) } -> styleFailed("The TV could not apply this subtitle style.")
@@ -202,6 +219,7 @@ internal class CastConnection(
                             }
                         }
                         "LOAD_FAILED", "LOAD_CANCELLED" -> {
+                            logError(data, null)
                             // A newer LOAD (subtitle change, audio switch) cancels the older one; that is expected.
                             val waiting = pendingLoad
                             val id = data.optInt("requestId", -1)
@@ -216,7 +234,7 @@ internal class CastConnection(
                             }
                         }
                     }
-                    CONNECTION -> if (data.optString("type") == "CLOSE") throw IllegalStateException("The receiver closed the casting connection")
+                    CONNECTION -> if (data.optString("type") == "CLOSE" && !replacing()) throw IllegalStateException("The receiver closed the casting connection")
                 }
             }
         } finally {
@@ -254,14 +272,26 @@ internal class CastConnection(
             return
         }
         when (CastSessionPolicy.receiverGone(transport != null, launching)) {
-            CastSessionPolicy.END -> {
+            CastSessionPolicy.END -> if (replacing()) {
+                // The idle player app closed while the replacement is prepared; load() starts it again.
+                transport = null; receiverSession = null; mediaSession = null; launching = false
+            } else {
                 status(JSONObject().put("playerState", "IDLE").put("idleReason", "CANCELLED")); close()
             }
-            CastSessionPolicy.LAUNCH -> {
-                launching = true
-                send("receiver-0", RECEIVER, JSONObject().put("type", "LAUNCH").put("appId", DEFAULT_APP))
-            }
+            CastSessionPolicy.LAUNCH -> if (!replacing()) launch()
         }
+    }
+
+    private fun launch() {
+        launching = true
+        send("receiver-0", RECEIVER, JSONObject().put("type", "LAUNCH").put("appId", DEFAULT_APP))
+    }
+
+    /** The TV's own reason, without the local media address. */
+    private fun logError(data: JSONObject, media: JSONObject?) {
+        Log.w("VLCPlus/CastPerf", "phase=receiver-error type=${data.optString("type")} code=${data.optString("detailedErrorCode")}" +
+            " reason=${data.optString("reason")} customData=${data.opt("customData")?.toString()?.take(200)}" +
+            " idleReason=${media?.optString("idleReason")} extended=${media?.optJSONObject("extendedStatus")?.optString("playerState")}")
     }
 
     private fun endSession() {
@@ -292,10 +322,16 @@ internal class CastConnection(
             deferredLoad = { load(url, mime, title, positionMs, subtitleUrl, autoplay, durationMs, style) }
             return
         }
+        if (transport == null) {
+            // The player app closed while this version was prepared: start it; ready() loads again.
+            if (!launching) launch()
+            return
+        }
         val media = JSONObject().put("contentId", url).put("contentType", mime).put("streamType", "BUFFERED")
         // Streaming conversion: HLS with CMAF (fMP4) audio and video segments.
         if (mime == HLS_MIME) media.put("hlsSegmentFormat", "fmp4").put("hlsVideoSegmentFormat", "fmp4")
-            .put("metadata", JSONObject().put("metadataType", 0).put("title", title))
+
+        media.put("metadata", JSONObject().put("metadataType", 0).put("title", title))
         if (durationMs > 0) media.put("duration", durationMs / 1000.0)
         val command = JSONObject().put("type", "LOAD").put("media", media)
             .put("autoplay", autoplay).put("currentTime", positionMs.coerceAtLeast(0) / 1000.0)
