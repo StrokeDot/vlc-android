@@ -186,4 +186,4 @@ jobs:
           gh release create "$TAG" signed-release/* \
             --target "$GITHUB_SHA" \
             --title "VLC Plus $TAG" \
-            --notes "VLC Plus .27: when the TV refuses a movie, VLC Plus can convert its picture live while it plays. Includes SHA-256 checksum. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."
+            --notes "VLC Plus .28: when the TV refuses a movie, VLC Plus can convert its picture live while it plays. Also fixes an empty media list when file access is granted after the first start. Includes SHA-256 checksum. Independent release, not affiliated with VideoLAN. Signed APK supports in-place updates from prior VLC Plus installs."

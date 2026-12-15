@@ -88,6 +88,7 @@ import org.videolan.resources.util.registerReceiverCompat
 import org.videolan.resources.util.startForegroundCompat
 import org.videolan.resources.util.stopForegroundCompat
 import org.videolan.tools.KEY_MEDIALIBRARY_AUTO_RESCAN
+import org.videolan.tools.KEY_MEDIALIBRARY_FIRST_SCAN_DONE
 import org.videolan.tools.KEY_MEDIALIBRARY_SCAN
 import org.videolan.tools.ML_SCAN_OFF
 import org.videolan.tools.Settings
@@ -302,8 +303,39 @@ class MediaParsingService : LifecycleService(), DevicesDiscoveryCb {
         }
     }
 
+    /**
+     * The database can be created before the storage permission is granted (e.g. Android restored old
+     * settings, so the welcome screens are skipped). It then exists but has no folder, and a reload finds nothing.
+     * The flag keeps an intentionally emptied folder list empty.
+     */
+    private fun isFirstScanMissing(): Boolean {
+        if (settings.getBoolean(KEY_MEDIALIBRARY_FIRST_SCAN_DONE, false)) return false
+        if (!Permissions.canReadStorage(this)) return false
+        if (medialibrary.foldersList.isEmpty()) return true
+        settings.putSingle(KEY_MEDIALIBRARY_FIRST_SCAN_DONE, true)
+        return false
+    }
+
+    private fun discoverMainStorage() {
+        for (folder in Medialibrary.getBanList())
+            medialibrary.banFolder(AndroidDevices.EXTERNAL_PUBLIC_DIRECTORY + folder)
+        if (preselectedStorages.isEmpty()) {
+            medialibrary.discover(AndroidDevices.EXTERNAL_PUBLIC_DIRECTORY)
+        }
+        else {
+            for (folder in preselectedStorages) {
+                medialibrary.discover(folder)
+            }
+            preselectedStorages.clear()
+        }
+    }
+
     private fun reload(path: String?) {
         if (reload > 0) return
+        if (path.isNullOrEmpty() && settings.getInt(KEY_MEDIALIBRARY_SCAN, -1) != ML_SCAN_OFF && isFirstScanMissing()) {
+            discoverMainStorage()
+            return
+        }
         if (path.isNullOrEmpty()) medialibrary.reload()
         else medialibrary.reload(path)
         val ctx = this@MediaParsingService
@@ -356,19 +388,7 @@ class MediaParsingService : LifecycleService(), DevicesDiscoveryCb {
             (medialibrary as StubMedialibrary).loadJsonData(Util.readAsset("basic_stub.json", ""))
         }
         when {
-            shouldInit -> {
-                for (folder in Medialibrary.getBanList())
-                    medialibrary.banFolder(AndroidDevices.EXTERNAL_PUBLIC_DIRECTORY + folder)
-                if (preselectedStorages.isEmpty()) {
-                    medialibrary.discover(AndroidDevices.EXTERNAL_PUBLIC_DIRECTORY)
-                }
-                else {
-                    for (folder in preselectedStorages) {
-                        medialibrary.discover(folder)
-                    }
-                    preselectedStorages.clear()
-                }
-            }
+            shouldInit || isFirstScanMissing() -> discoverMainStorage()
             upgrade -> {
                 //refresh has already be done in [MediaParsingService.initMedialib]
                 exitCommand()
