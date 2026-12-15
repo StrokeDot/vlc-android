@@ -82,6 +82,7 @@ import org.videolan.resources.EXTRA_REMOVE_DEVICE
 import org.videolan.resources.EXTRA_UPGRADE
 import org.videolan.resources.NotificationIds
 import org.videolan.resources.VLCInstance
+import org.videolan.resources.util.canReadStorage
 import org.videolan.resources.util.dbExists
 import org.videolan.resources.util.launchForeground
 import org.videolan.resources.util.registerReceiverCompat
@@ -94,6 +95,7 @@ import org.videolan.tools.ML_SCAN_OFF
 import org.videolan.tools.Settings
 import org.videolan.tools.getContextWithLocale
 import org.videolan.tools.localBroadcastManager
+import org.videolan.tools.putSingle
 import org.videolan.tools.removeFileScheme
 import org.videolan.vlc.gui.FeedbackActivity
 import org.videolan.vlc.gui.helpers.NotificationHelper
@@ -310,7 +312,7 @@ class MediaParsingService : LifecycleService(), DevicesDiscoveryCb {
      */
     private fun isFirstScanMissing(): Boolean {
         if (settings.getBoolean(KEY_MEDIALIBRARY_FIRST_SCAN_DONE, false)) return false
-        if (!Permissions.canReadStorage(this)) return false
+        if (!medialibrary.isInitiated || !canReadStorage(this)) return false
         if (medialibrary.foldersList.isEmpty()) return true
         settings.putSingle(KEY_MEDIALIBRARY_FIRST_SCAN_DONE, true)
         return false
